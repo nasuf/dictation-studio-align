@@ -3,7 +3,7 @@
 sentences' Whisper anchors (Qwen drifts on long audio). Qwen's words are matched back to each sentence's
 words by text (it drops lone dashes, so counting would shift). Writes eval/qwen/<key>.json
 {sentences: [{spokenStart, spokenEnd} or None], seconds}. Resumable. Local only.
-Usage: venv_qwen/bin/python -I -u scripts/qwen_align.py [KEY ... | @KEYS.json]   (default: every refined eval video)"""
+Usage: venv/bin/python -I -u scripts/qwen_align.py [KEY ... | @KEYS.json]   (default: every refined eval video)"""
 import difflib
 import json
 import os

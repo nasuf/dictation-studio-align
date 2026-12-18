@@ -1,6 +1,6 @@
 """Try Qwen3-ForcedAligner (mlx-audio) on one evaluation video's first minute: the hand-refined text of the
 rows in it, aligned to that stretch of audio. Prints the words' times next to the hand-refined row times.
-Usage: venv_qwen/bin/python -I scripts/qwen_try.py KEY"""
+Usage: venv/bin/python -I scripts/qwen_try.py KEY"""
 import json
 import sys
 import time
