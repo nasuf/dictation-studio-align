@@ -71,11 +71,20 @@ class _MonitorHomeState extends State<MonitorHome> {
           detail: 'batch.download 把每个视频的音频/字幕抓下来（fetch_audio / batch.py）',
           command: ['scripts/fetch_audio.py'],
           progress: () async {
-            final total = await _countJsonList('$kAlignRoot/new/batch/auto_import.json');
-            final done = await _countFiles('$kAlignRoot/new/audio', '.wav');
-            return (done: done, total: total, label: '音频');
+            final keys = await _readKeys('$kAlignRoot/new/batch/auto_import.json');
+            final wavs = await _wavVideoIds('$kAlignRoot/new/audio');
+            final done = keys.where((k) => wavs.contains(k.split(':').last)).length;
+            return (done: done, total: keys.length, label: '音频');
           },
-          summary: () async => _fileLine('$kAlignRoot/new/fetch.out', tail: true),
+          summary: () async {
+            final keys = await _readKeys('$kAlignRoot/new/batch/auto_import.json');
+            final wavs = await _wavVideoIds('$kAlignRoot/new/audio');
+            final done = keys.where((k) => wavs.contains(k.split(':').last)).length;
+            final extra = wavs.length - done;
+            return done == 0
+                ? _fileLine('$kAlignRoot/new/fetch.out', tail: true)
+                : '$done / ${keys.length} 个视频有音频${extra > 0 ? '（另 $extra 个清单外的旧文件）' : ''}';
+          },
         ),
         Stage(
           id: 'batch2',
@@ -83,14 +92,17 @@ class _MonitorHomeState extends State<MonitorHome> {
           detail: 'batch2.py：Whisper 合并 → 分句 → Qwen3 强制对齐 → 质量检查，写 out_v5',
           command: ['scripts/batch2.py'],
           progress: () async {
-            final total = await _countJsonList('$kAlignRoot/new/batch/auto_import.json');
-            final done = await _countJsonl('$kAlignRoot/new/batch/log_v5.jsonl');
-            return (done: done, total: total, label: '视频');
+            final keys = await _readKeys('$kAlignRoot/new/batch/auto_import.json');
+            final log = await _readLog('$kAlignRoot/new/batch/log_v5.jsonl');
+            final done = keys.where((k) => log[k]?['status'] == 'ok').length;
+            return (done: done, total: keys.length, label: '视频');
           },
           summary: () async {
-            final done = await _countJsonl('$kAlignRoot/new/batch/log_v5.jsonl', status: 'ok');
-            final pub = await _countJsonl('$kAlignRoot/new/batch/log_v5.jsonl', status: 'ok', publish: true);
-            return done == 0 ? null : '$done 个视频完成，$pub 个过质量门槛';
+            final keys = await _readKeys('$kAlignRoot/new/batch/auto_import.json');
+            final log = await _readLog('$kAlignRoot/new/batch/log_v5.jsonl');
+            final done = keys.where((k) => log[k]?['status'] == 'ok').length;
+            final pub = keys.where((k) => log[k]?['publish'] == true).length;
+            return done == 0 ? null : '$done / ${keys.length} 个视频完成，$pub 个过质量门槛';
           },
         ),
         Stage(
@@ -244,10 +256,34 @@ class _MonitorHomeState extends State<MonitorHome> {
   }
 
   // ---- progress helpers ----
-  Future<int> _countFiles(String dir, String ext) async {
+  Future<List<String>> _readKeys(String path) async {
+    final f = File(path);
+    if (!await f.exists()) return [];
+    final v = jsonDecode(await f.readAsString());
+    return v is List ? v.whereType<String>().toList() : [];
+  }
+
+  Future<Set<String>> _wavVideoIds(String dir) async {
     final d = Directory(dir);
-    if (!await d.exists()) return 0;
-    return d.list().where((f) => f.path.endsWith(ext)).length;
+    if (!await d.exists()) return {};
+    return d
+        .list()
+        .where((f) => f.path.endsWith('.wav'))
+        .map((f) => f.path.split('/').last.replaceAll('.wav', ''))
+        .toSet();
+  }
+
+  /// key -> last log entry for that key (later lines win).
+  Future<Map<String, Map<String, dynamic>>> _readLog(String path) async {
+    final f = File(path);
+    if (!await f.exists()) return {};
+    final out = <String, Map<String, dynamic>>{};
+    for (final line in await f.readAsLines()) {
+      if (line.trim().isEmpty) continue;
+      final v = jsonDecode(line);
+      if (v is Map && v['key'] is String) out[v['key'] as String] = v.cast<String, dynamic>();
+    }
+    return out;
   }
 
   Future<int> _countJsonList(String path) async {
@@ -263,20 +299,6 @@ class _MonitorHomeState extends State<MonitorHome> {
     final v = jsonDecode(await f.readAsString());
     if (v is! Map) return 0;
     return v.values.where((x) => x is List && x.isNotEmpty).fold<int>(0, (a, x) => a + (x as List).length);
-  }
-
-  Future<int> _countJsonl(String path, {String? status, bool? publish}) async {
-    final f = File(path);
-    if (!await f.exists()) return 0;
-    var n = 0;
-    for (final line in await f.readAsLines()) {
-      if (line.trim().isEmpty) continue;
-      final v = jsonDecode(line);
-      if (status != null && v['status'] != status) continue;
-      if (publish != null && v['publish'] != publish) continue;
-      n++;
-    }
-    return n;
   }
 
   Future<({int videos, int marks})?> _countMarksFile(String path) async {
