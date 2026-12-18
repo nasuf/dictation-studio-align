@@ -769,6 +769,7 @@ P0 → 评估集 → P1 → P2 → P3 → P4。P0 和评估集不依赖新模型
 
 | 日期 | 改动 | 线上 | 备份 |
 | --- | --- | --- | --- |
+| 2026-12-18 | `dictation-studio-align` 成为本地 git 仓库（未推远端）：只跟踪 `scripts/`、`docs/`、顶层小配置，音频/模型/数据缓存被忽略。这份文档从 `dictation-studio-service/docs/` 移过来（它在 service 里从未被跟踪）。service 只保留手动精校（`transcript_service.py`、后台编辑器、review_log），没有自动精校代码，行为不变 | — | — |
 | 2026-12-18 | `dropped` 第二轮删除并写入线上：56 个视频删 63 处（剩 261 处），判据是“大模型盲听转写里没有被删且字幕缺的词”（评估集 34/34）；不标精校；写入 0 跳过 0 失败，独立核对 56/56 通过 | 已写 | 服务器 `/root/backups/backup_dropped2_20261218.json`，本地 `new/backups/backup_dropped2_20261218.json` |
 | 2026-12-18 | 时间修复（`eval_time_fix.both_inside_1.0`，线上会改 211 个视频 445 句）：用户试听改动最大的 34 句里的前 6 句，认为线上现在的时间更好，决定不采用 | 没写 | — |
 | 2026-12-18 | `dropped` 标记删除并写入线上：45 个视频删 55 处（剩 125 处），不标精校；dry run 干净，写入 0 跳过 0 失败，独立核对 45/45 通过 | 已写 | 服务器 `/root/backups/backup_dropped_20261218.json`，本地 `new/backups/backup_dropped_20261218.json` |
