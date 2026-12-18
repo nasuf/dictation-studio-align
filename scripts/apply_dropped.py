@@ -1,0 +1,66 @@
+"""Run inside the service container: remove the dropped marks the LLM confirmed were right to remove
+(plan /tmp/dropped_plan.json {key: {prev_marks, marks, transcript_sha1, removed, removed_count}} from
+build_dropped_plan.py).
+Nothing else changes: the transcript, auto_transcript, refined flag, visibility and review_log are not touched,
+and every other mark stays as it was. A video is written only when it is private, nobody reviewed it, it is
+unrefined, its transcript is the one the confirmation was made on (sha1) and its marks are still prev_marks.
+Backs up the touched field first, re-reads and checks each video after writing. Not logged (no admin did it):
+save_review_marks(by=None). Videos left with no marks are NOT marked refined here.
+Usage: python /tmp/apply_dropped.py BACKUP_PATH [--dry-run]"""
+import hashlib
+import json
+import sys
+import time
+
+from content import repository, transcript_service
+
+
+def norm(marks):
+    return sorted((round(float(m['start']), 3), round(float(m['end']), 3), tuple(m['kinds']), (m.get('detail') or '')[:500])
+                  for m in marks)
+
+
+def sha1_of(transcript):
+    return hashlib.sha1(json.dumps(transcript, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+dry = '--dry-run' in sys.argv
+backup_path = sys.argv[1]
+plan = json.load(open('/tmp/dropped_plan.json'))
+backup, done, skipped, failed = {}, [], [], []
+counts = {'marks_removed': 0, 'marks_left': 0, 'videos_left_with_no_marks': 0}
+for key, d in plan.items():
+    ch, vid = key.split(':', 1)
+    v = repository.get_video(ch, vid)
+    transcript = json.loads(v['transcript']) if v else []
+    marks = json.loads(v.get('review_marks') or '[]') if v else []
+    why = ('not found' if not v else f"visibility {v.get('visibility')}" if v.get('visibility') != 'private'
+           else 'review logged' if v.get('review_log')
+           else 'refined' if str(v.get('is_refined')).lower() == 'true'
+           else 'transcript changed' if sha1_of(transcript) != d['transcript_sha1']
+           else 'marks changed' if norm(marks) != norm(d['prev_marks'])
+           else 'plan removes nothing' if not d['removed'] or len(marks) - len(d['marks']) != len(d['removed'])
+           else 'plan removes more than the confirmed marks' if norm(d['removed'] + d['marks']) != norm(d['prev_marks'])
+           else None)
+    if why:
+        skipped.append([key, why])
+        continue
+    counts['marks_removed'] += len(d['removed'])
+    counts['marks_left'] += len(d['marks'])
+    counts['videos_left_with_no_marks'] += not d['marks']
+    if dry:
+        done.append(key)
+        continue
+    backup[key] = {'review_marks': v.get('review_marks')}
+    json.dump(backup, open(backup_path, 'w'), ensure_ascii=False)
+    transcript_service.save_review_marks(ch, vid, d['marks'])
+    after = repository.get_video(ch, vid)
+    good = (json.loads(after['transcript']) == transcript
+            and json.loads(after.get('auto_transcript') or 'null') == json.loads(v.get('auto_transcript') or 'null')
+            and after.get('visibility') == 'private' and not after.get('review_log')
+            and str(after.get('is_refined')).lower() != 'true'
+            and norm(json.loads(after.get('review_marks') or '[]')) == norm(d['marks']))
+    (done if good else failed).append(key if good else [key, 'check after write failed'])
+print(json.dumps({'dry_run': dry, 'written' if not dry else 'would_write': len(done), **counts,
+                  'skipped': skipped, 'failed': failed, 'backup': None if dry else backup_path,
+                  'at': time.strftime('%Y-%m-%d %H:%M:%S')}, ensure_ascii=False))

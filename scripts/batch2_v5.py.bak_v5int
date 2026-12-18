@@ -1,0 +1,156 @@
+"""The auto-refine pipeline with Qwen3-ForcedAligner for sentence times and Parakeet for the merge's audio
+fit, instead of MMS_FA: batch2.process with those two swapped (scores in merge.features come from
+qwen_merge.score; sentence times from qwen_align in the whole video's review, as a drop-in for the MMS
+emissions/align). Emissions are MMS's only where a side's fit still needs them (they don't now). Local only;
+writes to OUT/<key>.json like batch2. Usage: venv/bin/python -I scripts/batch2_v5.py [KEY ...]"""
+import json
+import os
+import sys
+
+sys.path.insert(0, '/Users/songtao/Projects/dictation-studio-align/scripts')
+import batch2  # noqa: E402
+import merge  # noqa: E402
+import qwen_merge  # noqa: E402
+import qwen_decide  # noqa: E402
+import qwen_review_marks  # noqa: E402
+import vote_parakeet as vp  # noqa: E402
+import crosscheck_batch as cc  # noqa: E402
+
+cc.WHISPER, cc.AUDIO = '/Users/songtao/Projects/dictation-studio-align/eval/whisper', \
+    '/Users/songtao/Projects/dictation-studio-align/eval/audio'
+OUT = '/Users/songtao/Projects/dictation-studio-align/eval/out_v5'
+LOG = '/Users/songtao/Projects/dictation-studio-align/eval/log_v5.jsonl'
+os.makedirs(OUT, exist_ok=True)
+EVAL = '/Users/songtao/Projects/dictation-studio-align/eval'
+
+
+def process(key, v):
+    """batch2.process with the two swaps. v: {'original_transcript': json str}."""
+    vid = key.split(':', 1)[1]
+    batch2.OUT = OUT
+    batch2.LOG = LOG
+    qwen_merge.PARAKEET = qwen_merge.load_parakeet(vid)
+    if qwen_merge.PARAKEET is None:
+        raise batch2.Skip('no_parakeet')
+    merge.score = qwen_merge.score
+    merge_decide = qwen_decide.decide
+    # batch2.process aligns with batch2.align(em, ...); emissions(vid) yields MMS emissions, which
+    # qwen_align can't take: run the rest of batch2.process up to align here (it calls batch2.align only
+    # after the segment texts are known), then align with Qwen instead.
+    import clean as cleaner  # noqa: E402
+    import segment  # noqa: E402
+
+    lines = json.loads(v.get('original_transcript') or v.get('transcript') or '[]')
+    lines = [l for l in lines if isinstance(l, dict) and str(l.get('transcript', '')).strip()]
+    if not lines:
+        raise batch2.Skip('no_transcript')
+    text = ' '.join(str(l['transcript']) for l in lines)
+    letters = [c for c in text if c.isalpha()]
+    if letters and sum(not c.isascii() for c in letters) / len(letters) > 0.3:
+        raise batch2.Skip('not_english')
+    marks = sum(text.count(c) for c in '.?!') / max(1, len(text.split())) * 100
+    if marks < 2:
+        raise batch2.Skip(f'no_punctuation ({marks:.1f} sentence ends per 100 words)')
+    if not os.path.exists(f'{cc.WHISPER}/{vid}.json') or not os.path.exists(f'{cc.AUDIO}/{vid}.wav'):
+        raise batch2.Skip('no_audio_or_whisper')
+    whisper_redone = cc.redo_whisper(vid, lines) if cc.whisper_problems(vid, lines) else None
+    wh, segs = merge.whisper_words(vid)
+    cleaned = cleaner.clean(lines, heard=[t for w in wh for t in w['toks']], spoken=cc.spoken,
+                            filters=batch2.FILTERS.get(key.split(':', 1)[0], []))
+    cap = merge.caption_words(cleaned)
+    regions, anchored, stats = merge.regions(cap, wh)
+    # MMS emissions are not needed: Parakeet (qwen_merge) scores the sides' fit to the audio
+    em, spf, duration = None, None, None
+    import soundfile as sf  # noqa: E402
+    wave, sr = sf.read(f'{cc.AUDIO}/{vid}.wav')
+    duration = len(wave) / sr
+    feats = [merge.features(r, cap, wh, segs, em, spf, duration) for r in regions]
+    sides = merge.resolve_moves(regions, {k: merge_decide(f) for k, f in enumerate(feats)}, cap, wh)
+    take = {k: side != 'caption' for k, side in sides.items()}
+    decisions = [{**f, 'side': sides[k]} for k, f in enumerate(feats)]
+    for k, r in enumerate(list(regions)):
+        if sides[k] != 'caption' or r['lead'] or r['trail'] or not r['w']:
+            continue
+        if not r['c']:
+            decisions[k]['unmatched'] = [batch2.unmatched(r['w'], wh, segs)]
+            continue
+        subs, link, others = merge.inside_inserts(r, cap, wh, segs)
+        decisions[k]['unmatched'] = [batch2.unmatched(ids, wh, segs) for ids in others]
+        if subs:
+            anchored.update(link)
+        for sub in subs:
+            take[len(regions)] = True
+            regions.append(sub)
+            decisions.append({'nc': 0, 'nw': len(sub['w']), 't0': round(sub['t0'], 2), 't1': round(sub['t1'], 2),
+                              'lead': False, 'trail': False, 'conf': round(merge.confidence(wh, segs, sub['w']), 3),
+                              'sc': None, 'sw': None, 'ctext': '', 'wtext': ' '.join(wh[i]['text'] for i in sub['w']),
+                              'side': 'whisper', 'discourse': True})
+    merged, source = merge.merged_lines(cleaned, cap, wh, regions, anchored, take)
+    sents = segment.sentences_of(None, **batch2.PARAMS, texts=merged)
+    if not sents:
+        raise batch2.Skip('nothing_spoken')
+    for s in sents:
+        s['text'] = merge.tidy(s['text'])
+    anchor, heard = batch2.anchors(sents, wh)
+    # Sentence times with Qwen (qwen_align): like batch2.align, but no MMS emissions
+    import qwen_align_sentences  # noqa: E402
+    res, realigned = qwen_align_sentences.align(wave, sr, duration, [s['text'] for s in sents], anchor)
+    review = []
+    for k, (s, a) in enumerate(zip(sents, res)):
+        an = anchor[k]
+        off = None if not an else round(max(abs(a['spokenStart'] - an[0]), abs(a['spokenEnd'] - an[1])), 2)
+        flags = [f for f, bad in (('low score', a['meanScore'] < 0.5), ('off whisper', off is not None and off > batch2.OFF),
+                                  ('not heard', heard[k] < 0.5)) if bad]
+        toks = cc.spoken(s['text'])
+        pheard = vp.found(toks, vp.window(qwen_merge.PARAKEET, a['spokenStart'], a['spokenEnd'])) if toks else None
+        review.append({'i': k, **a, 'anchor': an and [round(an[0], 2), round(an[1], 2)], 'off': off,
+                       'heard': round(heard[k], 2), 'pheard': None if pheard is None else round(pheard, 2),
+                       'realigned': k in realigned, 'flags': flags, 'text': s['text']})
+    transcript = [{'start': a['start'], 'end': a['end'], 'transcript': s['text']} for s, a in zip(sents, res)]
+    bad = [t for t in range(len(transcript) - 1) if transcript[t]['end'] > transcript[t + 1]['start'] + 1e-6]
+    if bad or any(t['end'] <= t['start'] for t in transcript):
+        raise batch2.Skip(f'bad_times (overlaps at {bad[:5]})')
+    n = len(review)
+    quality = {
+        'agreement': round(stats['anchored'] / max(1, stats['caption_tokens']), 3),
+        'whisper_words_added': sum(x == 'whisper' for x in source),
+        'caption_words_dropped': sum(len(r['c']) for k, r in enumerate(regions) if take.get(k)),
+        'regions_changed': sum(take.values()),
+        'low_score_share': None,   # Qwen has no score; text-mark uses the two-aligners difference
+        'off_share': round(sum('off whisper' in r['flags'] for r in review) / n, 3),
+        'realigned': len(realigned),
+        'text_marked_share': round(sum(qwen_review_marks.text_marked(r) for r in review) / n, 3),
+    }
+    quality['publish'] = qwen_review_marks.publish(quality)
+    if whisper_redone is not None:
+        quality['whisper_redone'] = whisper_redone
+    json.dump({'key': key, 'duration': duration, 'transcript': transcript, 'review': review,
+               'quality': quality, 'merge': decisions},
+              open(f"{OUT}/{key.replace(':', '__')}.json", 'w'), ensure_ascii=False)
+    return {'sentences': n, **quality}
+
+
+def main():
+    keys = sys.argv[1:] or [json.loads(l)['key'] for l in open(f'{EVAL}/log_v4.jsonl') if '"ok"' in l]
+    if len(keys) == 1 and keys[0].startswith('@'):
+        keys = json.load(open(keys[0][1:]))
+    dump = json.load(open(f'{EVAL}/refined_dump.json'))
+    done = {f[:-5].replace('__', ':', 1) for f in os.listdir(OUT)} if not sys.argv[1:] else set()
+    import time
+    for n, key in enumerate(keys, 1):
+        if key in done:
+            continue
+        v = {'original_transcript': json.dumps(dump[key]['original_transcript'])}
+        t0 = time.time()
+        try:
+            batch2.log(key, 'ok', seconds=round(time.time() - t0), **process(key, v))
+        except batch2.Skip as e:
+            batch2.log(key, 'skipped', reason=str(e))
+        except Exception as e:
+            batch2.log(key, 'error', reason=f'{type(e).__name__}: {e}'[:300])
+    print('V5_DONE', flush=True)
+
+
+if __name__ == '__main__':
+    import traceback  # noqa: E402
+    main()

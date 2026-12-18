@@ -1,0 +1,16 @@
+# Python environments
+venv/
+venv_qwen/
+
+# Downloaded models (re-downloadable)
+models/
+
+# Audio / video / subtitles (re-downloadable)
+new/
+old/
+eval/
+
+# Python cache and OS files
+__pycache__/
+*.pyc
+.DS_Store
