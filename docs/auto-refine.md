@@ -13,7 +13,13 @@
 
 ## 代码位置
 
-精校脚本不在这个仓库里，在本机 `~/Projects/dictation-studio-align/`（自带 `venv`：torch/torchaudio 2.8、mlx_whisper、mlx_audio、parakeet_mlx、yt-dlp）：
+自动精校的全部代码、文档和监控 app 都在 `dictation-studio-align` 仓库（本机 `~/Projects/dictation-studio-align/`，远端 `git@github.com:nasuf/dictation-studio-align.git`）。后端 `dictation-studio-service` 只保留手动精校（`content/transcript_service.py` 的 `save_review_marks`、`mark_refined`，后台编辑器，`review_log`），里面没有自动精校代码。
+
+仓库里只跟踪 `scripts/`、`docs/`、`app/` 和顶层的小配置。`venv/`、`models/`、`new/`、`old/`、`eval/` 被 `.gitignore` 排除：音频、模型、缓存、中间结果都能重新生成，合计约 25 GB。不能重新生成的数据另外备份（见“数据和备份”）。注意 `new/` 下面的选片和导入脚本（`new/select.py`、`fetch.py`、`clarity.py`、`refine_loop.py`、`import_new_prod.py` 等）也因此没有进 git。
+
+只有一个 Python 环境 `venv/`（torch/torchaudio 2.8、mlx_whisper、mlx_audio、parakeet_mlx、yt-dlp）。原来的 `venv_qwen/` 没有独有的包，2026-12-18 删掉了。
+
+主流程用到的文件：
 
 | 文件 | 作用 |
 | --- | --- |
@@ -37,6 +43,25 @@
 | `scripts/eval_v5.py`、`eval_votes.py`、`eval_timing.py` | 评估：和人工精校版本比较 |
 | `scripts/batch2_v4.py` | 冻结的 v4 主流程，只给 `eval_refine.py`、`eval_v4.py` 复现 v4 用 |
 | `new/` | 补充新视频：选片、下载字幕和音频、清晰度筛选、导入 |
+
+大模型裁决和线上标记处理用到的文件（第 6 步“第二层”和第 7 步）：
+
+| 文件 | 作用 |
+| --- | --- |
+| `scripts/llm_judge.py` | 调用能听音频的大模型：`judge()`（第一版，一次调用）、`judge_v2()`（第二版，先盲听再裁决） |
+| `scripts/eval_llm.py` | 在评估集上跑 `judge`/`judge_v2`（`--v2`），`--report` 只重算 |
+| `scripts/llm_missing_new.py` | 新批次 `missing` 标记送 `judge_v2`，输出 `new/llm_missing_v5.json` |
+| `scripts/judge_missing_prod.py` | 线上现有 `missing` 标记送 `judge_v2`（标记和上下文取线上状态），输出到 `/tmp/ds_scripts/missingprod/judged.json` |
+| `scripts/dropped_confirm_batches.py` | 线上 `dropped` 标记送 `judge_v2`，输出 `new/dropped_llm.json`、`old/dropped_llm.json` |
+| `scripts/dropped_round2.py` | `dropped` 第二轮：按盲听转写分档（go1/go2/said/said_not_kept/mid） |
+| `scripts/build_dropped_plan.py`、`apply_dropped.py`、`verify_dropped.py` | 只删标记的写入流程：生成计划、容器里写入（`--dry-run`）、独立核对 |
+| `scripts/eval_text_llm.py`、`text_confirm_batches.py` | `text` 标记：大模型判“这句的词是不是正好是说的” |
+| `scripts/build_text_plan.py`、`apply_text_detail.py`、`verify_text_detail.py` | `text` 标记只改说明的写入流程 |
+| `scripts/eval_text*.py`、`eval_boundary.py`、`eval_mark_detail.py` | `text` 标记和时间判据的评估 |
+| `scripts/eval_time_fix*.py`、`time_fix_listen.py` | 时间修复的评估和试听页（结论：不采用） |
+| `scripts/eval_mfa.py` | MFA 对比评估（结论：不换） |
+| `scripts/find_zh_videos.py` | 多语言找片：按语言搜 YouTube，筛 5–15 分钟、有该语言人工字幕的视频（`--lang zh/ja/ko/es/fr`） |
+| `app/` | 监控 app `align_monitor`（Flutter macOS），见“监控 app” |
 
 依赖 Apple Silicon（Whisper、Parakeet、Qwen 都用 MLX），所以在 Mac 上跑，不在服务器上跑。
 
@@ -244,6 +269,43 @@
 
 新批次 382 个视频（v5）：自动裁决后剩 670 处标记、256 个视频（`text` 431、`missing` 163、`dropped` 64、`changed` 12、`added` 0），126 个视频可以直接标 refined。
 
+### 第二层：能听音频的大模型确认（P1-2）
+
+Parakeet 投票裁决不了的标记，再交给能听音频的大模型。大模型**只用来确认“现在的文字是对的”、去掉标记**，从不用来改字幕文字：评估集上它判“要补词/要把词放回去”时大多是错的（见下面的评测汇总）。
+
+**调用**（`scripts/llm_judge.py`）：
+
+- 模型 `qwen3.8-omni-flash`，DashScope 的 OpenAI 兼容接口（`https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions`），流式。密钥只从环境变量 `DASHSCOPE_API_KEY` 读（本机从 `dictation-studio-service/.env` 用 `set -a && source … && set +a` 读入），不写进代码和日志。
+- 请求一定要带 `timeout=(10, 30)`（连接 10 秒、两次数据之间 30 秒）。用 `timeout=120` 时流式请求会在中途挂住很久。每次调用最多试 3 次（`ATTEMPTS`），间隔 2、4、6 秒。
+- 音频片段：标记的 `t0 − 1` 到 `t1 + 1` 秒（`PAD = 1.0`），超过 30 秒（`MAX_CLIP`）的从中间截 30 秒；16 kHz 单声道 PCM16 wav，base64 放在 `input_audio` 里。
+- 缓存：结果按（视频、片段起止、模型）和（视频、kind、起点、字幕词、Whisper 词、模型）缓存成 JSON，重跑不重复付费。缓存目录由调用方指定（评估集 `eval/llm_cache_v2/`，新批次 `new/llm_cache_v2/`，线上重判 `/tmp/ds_scripts/missingprod/llm_cache/`）。
+
+**第二版 `judge_v2`（现在用的）分两次调用**：
+
+1. **盲听**：只给音频，不给任何文字。要求逐字写下听到的话，包括起头、重复的词，不写没说的；换说话人换行，唱的写成 `[sung: …]`，片段、电视、资料画面、人群的声音写成 `[background: …]`。输出 `{"heard": "…"}`。
+2. **裁决**：再给一次音频，加上第 1 步它自己的听写、前后句（`before`/`here`/`after`，取自当前字幕）、字幕和 Whisper 在这里的文字，以及取舍规则 `RULES`。**不给 Parakeet 的文字**（第一版给了，结果一半的 `heard` 是照抄 Parakeet）。输出 `{choice: caption | whisper | other, text, type, confidence, reason}`；`type` 是 `body`（正文）、`filler`（口头零碎、起头、重复半句）、`ad`、`intro`、`outro`、`offscreen`（画外的人）、`background`、`sung`、`unclear`。
+
+`RULES` 照本文档已有的原则写，没有按评估集的个别例子调：
+
+- 频道上传的字幕是起点。
+- 字幕漏掉的词，只有是主要说话人自己说的、属于正题的话才补。
+- 即使说了也不补：口头零碎话、起头和重复的半句；片尾念的频道名和结束语；赞助口播和推广；字幕没收的画外提问；背景人声（片段、电视、资料画面、人群、唱歌）。
+- 字幕词只有完全没说（剪掉了，或写了没念）才删。
+
+各类问法：`missing` 问“按规则这些 Whisper 词该不该补”（`whisper` = 补，`caption` = 不补）；`dropped` 问“被删的字幕词这里说了没有”（`caption` = 说了、该放回去，`whisper` = 没说、删对了）；`changed` 问字幕和 Whisper 哪边是说的。
+
+**每类标记现在怎么用大模型的结果**：
+
+| kind | 去掉标记的条件 | 依据 | 线上做过的 |
+| --- | --- | --- | --- |
+| `missing` | 判 `caption`（不补） | 评估集 30 / 30 对（含 6 词以上的长内容 14 / 14） | 2026-12-16 删 56 处；剩下的 22 处是当时判“该补”的，留给人工 |
+| `dropped` | 盲听转写里没有一个被删、且当前字幕缺的词（第二轮判据，不看模型最后的判断） | 评估集 34 / 34 对 | 2026-12-18 两轮共删 118 处 |
+| `text` | 不删。大模型判词对时，只把说明改成“词已确认，请检查时间” | 词对的判断 102 / 104 对，但其中大部分时间是错的 | 2026-12-17 改了 462 处说明 |
+| `changed` | 不自动处理 | 评估集只有 2 处 | — |
+| `added` | Parakeet 那一层已处理 | | |
+
+判据只认评估集上全对、且用户抽听过的组合。评估集样本量的含义：0 错的 20 处只能说明准确率大概率（95% 置信）不低于 86%，34 处约 91%，要说明 98% 需要约 150 处全对。
+
 ## 7. 写入线上
 
 所有写入都在服务容器里运行，调用的是后台页面用的同一套函数。脚本经 `scp` 传到 VPS，再 `docker cp` 进容器，用 `docker exec -w /app/src -e PYTHONPATH=/app/src dictation-studio-service python /tmp/x.py` 运行。大文件先 gzip 再传。
@@ -268,6 +330,15 @@
 
 更早的脚本 `import_prod.py`（只写字幕）、`apply_review_prod.py`（写标记和 refined）、`apply_settled_prod.py`（删除自动裁决掉的标记）规则相同，用于 v4 时期。
 
+**只删标记、只改说明的写入**（2026-12-17 起，`dropped` 两轮和 `text` 说明都用这个流程）：不动字幕，所以比上面的流程简单，但步骤一样完整。
+
+1. 重新导出要动的视频的线上状态：本地写一份 keys 清单，传到容器 `/tmp/v5_keys.json`，跑 `prod_v5/dump_state.py`，拉回本地。**每次都要重新导出**，不能用几天前的导出：中间可能已经写过别的改动（2026-12-18 就是这样发现 `missing` 的 33 处早已删掉）。
+2. 本地生成计划（如 `build_dropped_plan.py <目录>`）：每个视频 `{prev_marks, marks, transcript_sha1, auto_transcript, removed, removed_count}`。只有线上标记和本地判过的那条完全一致（起点、终点、kind、detail）才放进计划，并核对线上字幕就是本地判断时用的那份 out_v5 字幕。比较 detail 时注意标记里引用的原文最多 160 字符，要按同样规则截断再比。
+3. 容器里 `--dry-run`，把会改几个视频、删几处、剩几处、几个视频删完后没有标记、跳过和失败的原因给用户看。
+4. 用户确认后写入：写前再核对一遍条件（private、无 `review_log`、未精校、字幕 sha1 一致、标记和 `prev_marks` 一致），先把这些视频的 `review_marks` 备份到服务器 `/root/backups/`，用 `save_review_marks(by=None)` 写（不写 `review_log`），每个视频写完回读核对。
+5. 独立核对脚本（只读）逐项再查一遍，备份拷一份到本地 `new/backups/`。
+6. 删完后没有标记的视频，**不自动标精校**（用户 2026-12-18 决定），保持未精校，等人工或以后另行决定。
+
 写入后要更新本文档的“变更记录”。
 
 ## 补充新视频（`new/`）
@@ -290,12 +361,86 @@ YouTube 对请求太密的会话会限流，最长一小时。选片每个视频
 - 评估的真值：人工精校版本（`eval/refined_dump.json`），加上用户逐条听过的结果（`eval/truth_listened.json`，覆盖人工版本）。指标：文字和人工版本的差异（每 100 词编辑数）、起止相差超过 0.3 秒和 1 秒的句子比例、`text` 标记的准确率、门槛拦下的视频。
 - 合并阈值的依据可以用 `scripts/merge_features.py` 重新计算：它会在人工精校过的视频上统计每个差异段的特征，以及人工最终采用了哪一边。
 - 跑 v5 的 Python 一律加 `-I`（下载的文件是不可信数据，`-I` 不从当前目录导入模块）。
+- 调用付费 API 的脚本（`llm_judge` 系列、`jobs.tag_videos`）先问用户再跑。
+
+## 评测和数据分析结论汇总
+
+下面把各次评测的结论集中列出，细节和过程在“优化计划”各节。
+
+**评估集**：线上 230 个人工精校过的公开视频，228 个跑通（2 个没有标点跳过），可严格对比的句子约 1 万句。真值是人工精校版本（`eval/refined_dump.json`），用户逐条听过的地方覆盖人工版本（`eval/truth_listened.json`，24 处：changed 类 21 处里 18 处 ASR 对、`dropped` 3 处是真值标错）。所以人工版本本身也不全对，有分歧时以听音为准。
+
+**评测指标**：
+
+| 指标 | 怎么算 |
+| --- | --- |
+| 文字差异 | 和人工版本比，每 100 词的编辑数 |
+| 时间误差 | 实际说话范围（`spokenStart`/`spokenEnd`）的起止和人工句子相差超过 0.3 秒、1 秒的句子比例；“严格对应”只算自动句和人工句首尾词都相同的句子 |
+| 标记准确率 | 打了标记的句子里真有问题（文字不同或起止差超过 1 秒）的比例 |
+| 裁决准确率 | 自动判“现在的文字对”时，真值也是这样的比例，按 kind 分开 |
+| 门槛 | 不能发布的视频里有多少是差视频（每 100 词编辑超过 1，或超过 10% 的句子起止差超过 1 秒） |
+
+**主要结论**：
+
+| 主题 | 结论 | 数据 |
+| --- | --- | --- |
+| v4 → v5（换掉非商用的 MMS_FA） | 文字和计时持平，`text` 标记更准，可以替换 | 文字 0.365 → 0.357 处/100 词；起止超过 1 秒 4.5% → 4.8%；`text` 标记 114 句 28% 有问题 → 273 句 34% |
+| 对齐器 | Qwen3-ForcedAligner 最好，不换 | MFA 起止超过 1 秒 22.6%（Qwen 20.0%），严格对应的句子 7.9%（Qwen 4.8%）；VAD 静音吸附 20.0% → 24.6% |
+| 误差大的句子的来源 | 主要是分句和人工不同，不是对齐错 | 两个对齐器一致（差 ≤ 0.05 秒）的句子里仍有 1,661 句超过 1 秒，占全部超过 1 秒的 69% |
+| 人工切点 | 人工在句间停顿里的切点不固定，0.3 秒级的差异不能直接算错 | 998 个停顿 ≥ 0.6 秒的边界里，人工切在停顿前 20% 的 274 个、后 20% 的 219 个 |
+| Parakeet 自动裁决 | `missing`、`added`、`changed`（排除缩写）可以裁决 | 23 / 23、9 / 9、25 / 26 |
+| 两个 ASR 都听到、字幕没有的词 | 不能按投票补 | 53 处里人工只补了 4 处（其余是插入的片段、背景人声） |
+| 大模型改文字 | 不可靠，不用 | `missing` 判“要补”29 处只有 4 处对；`dropped` 判“该放回去”10 处只有 2 处对；线上判“其实说了”的 57 处里 40 处和它自己的盲听矛盾 |
+| 大模型确认“现在的文字对” | 可用 | `missing` 判“不补”30 / 30；`dropped` 判“删对了”20 / 20（置信度 ≥ 0.9）；按盲听判据 34 / 34 |
+| 大模型第一版 vs 第二版 | 第二版先盲听、不给 Parakeet 文字，模型才真的在听 | `heard` 和 Parakeet 文字完全相同：52 / 104 → 9 / 104 |
+| 盲听转写 vs 模型最后的判断 | 盲听那一步更可靠 | `dropped` 第二轮按盲听判据，评估集 34 / 34；判断和盲听自相矛盾的 8 处也全对 |
+| 大模型的稳定性 | 同一处两次判的结果可能不同 | 线上 22 处 `missing` 隔两天重判，6 处 choice 变了，盲听只有 8 处逐字相同 |
+| `text` 标记 | 不能自动删，它标的就是时间问题 | 大模型判词对 104 个里 102 个对，但其中只有 34 个时间也对；用 Whisper 锚点检验 273 个一个都过不了 |
+| Parakeet 分流 `text` | 不可用 | `pheard ≥ 0.95` 会清掉 121 个，其中 89 个是真问题 |
+| 时间修复（`both_inside_1.0`） | 评测上有小幅改善，用户试听后否决 | 被标记句误差中位 1.46 → 1.18 秒；原版在 85 个视频上会时间倒挂 |
+| 质量门槛 | 只能拦下一部分差视频 | 228 个视频拦下 10 个，6 个是差视频；52 个差视频大多是整段计时偏或字幕改写多，机器信号分不出 |
+| `text` 标记规则本身 | 有用，保留 | 打了标记的句子起止 1 秒内只有 72%，没打的 96% |
+
+**统计口径的坑**（都踩过）：
+
+- 比较两段文字前必须先用 `crosscheck_batch.spoken()` 分词。不分词时 `vote_parakeet.found` 会按字符比，同一份数据算出 23 处和 48 处两个结果。
+- 要看“命中了几个词”，不能只看合计比例。
+- 两个词写成一个或一个写成两个（`Woo-hoo!` / `Woohoo!`、`Hypertumors` / `Hyper tumors`）要算听到。
+- 盲听到的词如果已经在前后字幕里，不算新信息。
+- 标记的 detail 引用原文最多 160 字符，对照时要按同样规则截断。
+- 同一句上可以有两条起止和 kind 都相同的标记，核对时按列表比，不能按（起止，kind）当字典键。
+- 本地结果文件不知道哪些已经写到线上，处理线上前先对照线上当前状态和备份。
+
+**样本量**：评估集上 0 错的 20 处只能说明准确率（95% 置信）不低于约 86%，34 处约 91%，要说明 98% 需要约 150 处全对。所以放开一类自动处理时，除了评估集，还要用户抽听线上样本（`dropped` 第一轮用户听了 6 处，6 处一致）。
+
+## 数据和备份
+
+| 数据 | 位置 | 能否重新生成 |
+| --- | --- | --- |
+| 音频（wav/webm） | `new/audio/`、`old/audio/`、`eval/audio/`，约 21 GB | 能，重新下载 |
+| 模型 | `models/`、Hugging Face 缓存 | 能 |
+| Whisper、Parakeet 结果 | `*/batch/whisper/`、`*/batch/parakeet/`、`eval/parakeet/` | 能，但要跑很久 |
+| 大模型结果和缓存 | `eval/llm_cache*/`、`new/llm_cache_v2/`、`old/llm_cache_v2/`、`*/dropped_llm.json`、`new/llm_missing_v5.json` | 要重新付费，且结果有随机性，不能完全复现 |
+| 评估集真值 | `eval/refined_dump.json`、`eval/truth_listened.json`、`eval/dropped_listened_prod.json` | 听音结果不能重新生成 |
+| 线上写入前的备份 | 服务器 `/root/backups/`，本地 `new/backups/` | 不能 |
+| 多语言找片结果 | `new/multilang/<lang>_candidates.json` | 能，重新搜索（结果会变） |
+
+不能重新生成的部分（不含音频，约 450 MB，压缩后 83 MB、9,682 个文件）在 2026-12-18 打包备份到 `~/Projects/dictation-studio-backup/align-data-2026-12-18.tar.gz`。以后有新的听音结果、大模型结果或线上备份，要再打一次包。
+
+## 监控 app（`app/`，align_monitor）
+
+Flutter macOS 桌面 app，用来看流水线每个阶段的进度，并一键跑某个阶段。运行：`cd app && flutter run -d macos`。
+
+- 五个阶段卡片：下载音频（`fetch_audio.py`）→ 合并·分句·对齐（`batch2.py`）→ 审查标记（`review_marks_v5.py`）→ `dropped` 确认（`dropped_confirm_batches.py`）→ `missing` 确认（`llm_missing_new.py`）。后两个标“付费”，点运行前会弹确认。
+- 进度从文件读，每 3 秒刷新：只数清单（`new/batch/auto_import.json`）里的视频，按“有 wav”“日志最后一条是 ok”去重计数。直接数文件或日志行会超过总数（目录里有清单外的旧 wav，日志里有 skipped 和重复行）。
+- 运行时起 `venv/bin/python -I -u scripts/…`，输出显示在下方日志面板，可以停止；付费阶段的密钥从 `dictation-studio-service/.env` 读进子进程环境，不显示。
+- 关掉了 macOS sandbox（`macos/Runner/*.entitlements` 的 `app-sandbox = false`），否则不能起子进程、读不到仓库目录。仓库路径写死在 `lib/main.dart` 的 `kAlignRoot`。
+- 它只覆盖本地的各阶段，不做线上写入；线上写入仍按第 7 步手动、先 dry run 再确认。
 
 ## 优化计划（2026-12-14）
 
 目标：尽量减少人工审核，使大批量引入各种语言的视频成为可能。最终状态是视频自动发布，人工只做抽检，再加上用户反馈兜底。背景音乐盖住人声、多人同时说话、字幕有意改写过的地方，机器始终会有不确定的时候，所以目标不是每个视频都零错误，而是让这类情况足够少，并且能被发现。
 
-### 进度总览（2026-12-16）
+### 进度总览（2026-12-18）
 
 | 项 | 状态 | 说明 |
 | --- | --- | --- |
@@ -305,13 +450,17 @@ YouTube 对请求太密的会话会限流，最长一小时。选片每个视频
 | 分句修复 | 完成 | |
 | 评估集 | 完成 | 228 个视频 |
 | P1-1 第二个 ASR 投票 | 完成，已上线 | Parakeet 自动裁决 `missing`、`changed`、`added` |
-| P1-2 能听音频的 LLM 裁决 | 评估过，待定 | LLM 改文字不准，不用；第二版确认 `missing`“不补”30 / 30 对，可以用来去掉标记，待用户决定 |
-| P1-3 长段补充的分类 | 评估过，待定 | 并入 `missing`：长内容判“不补”14 / 14 对 |
+| P1-2 能听音频的 LLM 裁决 | 完成，只用于确认 | LLM 改文字不准，不用；只用来确认“现在的文字对”、去掉标记 |
+| P1-3 长段补充的分类 | 完成，并入 `missing` | 长内容判“不补”14 / 14 对 |
 | P2-1 换对齐器（许可） | 完成，已上线 | v5：Qwen3-ForcedAligner |
 | P2-2 交叉校验 | 完成（改了做法） | 没有同时跑两个对齐器，改用 Qwen 离 Whisper 锚点的距离加两个 ASR 听到多少 |
 | P2-3 VAD 边界吸附 | 评估过，不用 | 时间变差：起止超过 1 秒 20.0% → 24.6% |
 | 换更准的对齐器（MFA） | 评估过，不用 | 评估集上比 Qwen 略差，见 P2 节“MFA 评估” |
-| P3 多语言 | 未做 | |
+| P1-2 `missing` 上线 | 完成，已上线 | 2026-12-16 删 56 处；线上剩 22 处是判“该补”的，2026-12-18 重判后仍留给人工 |
+| P1-2 `dropped` 上线 | 完成，已上线 | 2026-12-18 两轮删 118 处，剩 29 处留人工 |
+| `text` 标记 | 只改说明 | 2026-12-17 有 462 处说明改成“词已确认，请检查时间”；不删 |
+| 时间修复 | 评估过，不用 | 用户试听后否决（2026-12-18） |
+| P3 多语言 | 找片完成 | 2026-12-18 五种语言找片，见 P3 节；还没选定先做的语言 |
 | P4 门槛 | 完成 | 在评估集上重新定了 |
 | P4 抽检、用户错误报告 | 未做 | |
 | 新批次换 v5 | 完成，已上线 | 380 个视频 |
@@ -561,6 +710,15 @@ LLM 改文字的准确率仍然低：`missing` 判“要补”的 29 处只有 4
 - 判“不补”的 63 处按类型分：口头零碎话 27、赞助口播 13、背景人声 13、画外提问 7、开场 1、唱歌 1、正文 1。那 1 处“正文”是 Whisper 写成 "going to want to"，说话人说的是 "gonna wanna"，字幕已经有了。
 - 去掉这些标记后，新批次 256 个有标记的视频里，只有 4 个变成没有标记、又过了质量门槛，可以直接标 refined。剩下的标记多是 `text` 类。
 - 抽样听音清单：`new/llm_missing_listen.md`，从 63 处里随机抽 20 处（固定随机种子 20261216），每处带 YouTube 跳到该时间的链接。用户听过确认后，才考虑写线上。
+- **已写线上（2026-12-16）**：判“不补”的 63 处里，56 处在 32 个 private 视频上，全部删掉（不只是置信度 ≥ 0.9 的 33 处，置信度分布：1.0 有 5 处、0.9 有 33 处、0.8 有 16 处、0.7 有 2 处），4 个视频删完后标为已精校。另外 7 处在已公开的 `big_think:2EtZHm-gs5o` 上，没动。备份 `new/backups/backup_llm_missing.json`（32 个视频删除前的 `review_marks` 和 `is_refined`）。
+
+**线上剩余 `missing` 的重判（2026-12-18，`scripts/judge_missing_prod.py`）**
+
+- 起因：想按“判不补且置信度 ≥ 0.9”的 33 处去删线上 `missing` 标记，重新导出这 20 个视频的线上状态后，发现线上 `missing` 只剩 22 处（10 个视频），和这 33 处**完全没有交集**。核对备份后确认：33 处里 30 处在 12-16 就已经删掉了，剩下 3 处在已公开的 `big_think:2EtZHm-gs5o` 上（按规则不动）。线上剩下的 22 处，正是 12-16 时大模型判“该补”或“都不对”的。
+- 教训：拿本地结果去处理线上之前，先对照线上当前状态和过去的写入记录（变更记录、备份），本地结果文件不会记得哪些已经写过。
+- 用 `judge_v2` 把这 22 处重新判了一次（标记、前后句取线上状态，音频和 Whisper 词取本地；44 次调用，输入约 2 万 token、输出约 5.9 万 token，0 失败）：`whisper`（该补）15、`caption`（不补）6、`other` 1。判“不补”的 6 处里只有 1 处置信度 ≥ 0.9（`big_think:IOmQrv7GLvU` 475.8s 的 “is, is”，0.92）。
+- **同一处两次判的结果不完全一样**：12-16 判 `whisper` 的 20 处，这次有 5 处变成 `caption`；判 `other` 的 2 处有 1 处变成 `caption`。盲听转写 22 处里只有 8 处逐字相同。所以模型输出有随机性，单次的判断不能当成确定结论；这也说明只按评估集上验证过的组合（“判不补”、“盲听里没有”）放开是必要的。
+- 结论：这 22 处**不自动删**，全部留给人工。试听页 `new/missing_prod_listen_20261218.md`（每处带链接、Whisper 听到的词、当前句子、模型判断），重判结果 `new/missing_prod_judged_20261218.json`。
 
 **上线方式**：按 kind 逐类放开。每一类在评估集上的文字裁决一致率达到既定门槛（例如 98%，具体数值在评估集上定），才停止给这一类打标记。建议顺序：`missing` → `changed`/`dropped` → `added`。
 
@@ -722,6 +880,26 @@ LLM 改文字的准确率仍然低：`missing` 判“要补”的 29 处只有 4
 1. **字幕归一化保留显式原文映射**：`clean.py`/`merge.py` 现在把字幕归一化后靠 diff 对回原文，容易在改动大的地方对错。改成归一化时保留字符索引/token 映射，能随时映射回原文；归一化文本只用于对齐，不写库。
 2. **显示单位和对齐单位分层**：不要把"前端高亮的词"和"对齐模型给出的最小时间单位"混为一谈。中文按分词显示、底层可以是字/音素；日语用 SudachiPy 分词、不预设一定有 mora 时间戳；韩语按空格分 eojeol。底层模型没给可靠边界，就不要平均切分或插值伪造精确时间戳。每种语言独立 benchmark（边界 MAE、覆盖率、文本匹配率）后才上线，不以"能跑通"为达标。
 
+**第一步是每种语言先搭评估集，再改代码**（用户 2026-12-18 确定）。英语的评估集来自线上 230 个人工精校过的公开视频，其他语言线上几乎没有视频，所以要先从 YouTube 找片。
+
+**找片（2026-12-18，`scripts/find_zh_videos.py --lang zh|ja|ko|es|fr`）**
+
+- 做法：每种语言 7–10 个面向学习者的搜索词（如 “slow chinese comprehensible input”、“慢速中文 听力”），每个词取前 40 条结果（`yt-dlp --flat-playlist` 的 `ytsearch40:`），去重后只留 300–900 秒的（英语库 83% 在这个范围，中位 535 秒），再逐个视频读一次 `-J`，只留**有该语言人工字幕轨**（`subtitles`，不算 `automatic_captions`）的。只读，不下载。
+- 一个重要发现：很多面向学习者的中文视频只有英文字幕，或者字幕烧在画面里，没有中文字幕轨。所以“有本语言的人工字幕轨”必须作为硬条件。
+- 结果（候选按观看数排序，保存在 `new/multilang/<lang>_candidates.json`）：
+
+| 语言 | 时长合适的 | 有本语言人工字幕 | 频道数 | 观看数中位 | 改造难度 | 第二个 ASR |
+| --- | --- | --- | --- | --- | --- | --- |
+| 韩语 | 74 | **59** | 16 | 2.7 万 | 中：按空格分 eojeol，但形态变化多 | Parakeet 不支持，需要 Qwen3-ASR |
+| 中文 | 89 | 49 | **23** | 2.7 万 | 高：无空格，要分词，显示单位和对齐单位分层 | 同上 |
+| 西班牙语 | 78 | 35 | 10 | 11.8 万 | 低：有空格，接近英语 | Parakeet 支持 |
+| 日语 | 65 | 30 | 19 | 15.9 万 | 高：无空格，SudachiPy 分词 | Parakeet 不支持 |
+| 法语 | 101 | 18 | 7 | 6.3 万 | 低：有空格 | Parakeet 支持 |
+
+- 说明：这是一轮搜索的样本，不是 YouTube 上的总量。换搜索词或直接按频道翻视频列表还能找到更多；这里的数字用来比较各语言的相对多少。中文候选里 jiayouchinese 一个频道占 14 个，其余分散。
+- Qwen3-ForcedAligner 支持这五种语言（中、英、粤、法、德、意、日、韩、葡、俄、西）。
+- 还没决定先做哪种语言：推荐中文（资源第二、频道最分散、用户能亲自听对错），资源最多的是韩语，最容易改的是西班牙语。
+
 ### P4：自动发布门槛和抽检
 
 - 用评估集校准 `publish` 门槛，目标定成“自动发布的视频里，错句率不高于既定值”，取代现在凭经验定的 `agreement`、`low_score_share`。
@@ -774,7 +952,11 @@ P0 → 评估集 → P1 → P2 → P3 → P4。P0 和评估集不依赖新模型
 
 | 日期 | 改动 | 线上 | 备份 |
 | --- | --- | --- | --- |
-| 2026-12-18 | `dictation-studio-align` 成为本地 git 仓库（未推远端）：只跟踪 `scripts/`、`docs/`、顶层小配置，音频/模型/数据缓存被忽略。这份文档从 `dictation-studio-service/docs/` 移过来（它在 service 里从未被跟踪）。service 只保留手动精校（`transcript_service.py`、后台编辑器、review_log），没有自动精校代码，行为不变 | — | — |
+| 2026-12-18 | 文档补全：大模型裁决层、只删标记的写入流程、评测结论汇总、数据和备份、监控 app | — | — |
+| 2026-12-18 | 多语言找片（`scripts/find_zh_videos.py`）：中 49、日 30、韩 59、西 35、法 18 个有本语言人工字幕的 5–15 分钟候选，存 `new/multilang/` | — | — |
+| 2026-12-18 | 线上剩余 22 处 `missing` 重判（`scripts/judge_missing_prod.py`）：只有 1 处“不补”且置信度 ≥ 0.9，不自动删，全部留人工；发现原计划的 33 处 12-16 已删 | 没写 | — |
+| 2026-12-18 | 监控 app `align_monitor`（`app/`）；数据打包备份；删掉 `venv_qwen` 和 service 里两个 WhisperX 死文件；仓库推到远端 `nasuf/dictation-studio-align`（public） | — | `~/Projects/dictation-studio-backup/align-data-2026-12-18.tar.gz` |
+| 2026-12-18 | `dictation-studio-align` 成为 git 仓库：只跟踪 `scripts/`、`docs/`、顶层小配置，音频/模型/数据缓存被忽略。这份文档从 `dictation-studio-service/docs/` 移过来（它在 service 里从未被跟踪）。service 只保留手动精校（`transcript_service.py`、后台编辑器、review_log），没有自动精校代码，行为不变 | — | — |
 | 2026-12-18 | `dropped` 第二轮删除并写入线上：56 个视频删 63 处（剩 261 处），判据是“大模型盲听转写里没有被删且字幕缺的词”（评估集 34/34）；不标精校；写入 0 跳过 0 失败，独立核对 56/56 通过 | 已写 | 服务器 `/root/backups/backup_dropped2_20261218.json`，本地 `new/backups/backup_dropped2_20261218.json` |
 | 2026-12-18 | 时间修复（`eval_time_fix.both_inside_1.0`，线上会改 211 个视频 445 句）：用户试听改动最大的 34 句里的前 6 句，认为线上现在的时间更好，决定不采用 | 没写 | — |
 | 2026-12-18 | `dropped` 标记删除并写入线上：45 个视频删 55 处（剩 125 处），不标精校；dry run 干净，写入 0 跳过 0 失败，独立核对 45/45 通过 | 已写 | 服务器 `/root/backups/backup_dropped_20261218.json`，本地 `new/backups/backup_dropped_20261218.json` |
@@ -792,7 +974,7 @@ P0 → 评估集 → P1 → P2 → P3 → P4。P0 和评估集不依赖新模型
 | 2026-12-16 | P1-2 第二版（先独立听写、写明取舍规则、不给 Parakeet 文字）：`missing` 判“不补”30 / 30 对，`dropped` ≥0.9 时 19 / 20 | — | — |
 | 2026-12-16 | P1-2、P1-3 在评估集上试 `qwen3.8-omni-flash`（104 处），比现行规则差，不上线 | — | — |
 | 2026-12-16 | 旧批次 384 个视频换成 v5：新标 refined 9 个、保持 53 个、改回未精校 112 个；322 个视频共 1,162 处标记 | 已写，`verify_v5.py` 384/384 通过 | 容器 `/tmp/backup_old_v5_20261216_200624.json` |
-| 2026-12-16 | 删除大模型确认的 56 处 `missing` 标记（32 个视频），4 个视频标为已精校 | 已写，核对 0 异常 | 容器 `/tmp/backup_llm_missing.json` |
+| 2026-12-16 | 删除大模型判“不补”的 56 处 `missing` 标记（32 个视频，不限置信度），4 个视频标为已精校 | 已写，核对 0 异常 | 容器 `/tmp/backup_llm_missing.json`，本地 `new/backups/backup_llm_missing.json` |
 | 2026-12-16 | 文档按 v5 重写正文；线上写入脚本移入 `scripts/prod_v5/` | — | — |
 | 2026-12-16 | 旧批次 387 个视频开始用 v5 在本地重跑（`scripts/old_v5.py`）。13 个不动：10 个精校后被人改过，2 个已公开，`be_smart:qdNE4WygyAk` 对不上 | 还没写 | — |
 | 2026-12-16 | 新批次 380 个视频换成 v5：新标 refined 43 个、保持 82 个、改回未精校 83 个；255 个视频共 654 处标记 | 已写，`verify_v5.py` 380/380 通过 | 服务器 `/root/backup_v5_20261216_132643.json`，本地 `new/backups/` |
@@ -815,7 +997,7 @@ v4 用 torchaudio 的 MMS_FA（CC-BY-NC）同时做两件事：合并时给两�
 - **`text` 标记**：至少 4 词、`meanScore < 0.4` 的句子；但 Whisper 听到 80% 以上、开头离锚点不超过 0.3 秒、结尾不超过 0.5 秒、且 `meanScore ≥ 0.2` 的不标。
 - **发布门槛**：`agreement ≥ 0.90` 且 `low_score_share ≤ 0.10`。
 
-## 系统现状和路线图（2026-12-16）
+## 系统现状和路线图（2026-12-18 更新）
 
 ### 现状
 
@@ -826,7 +1008,7 @@ v4 用 torchaudio 的 MMS_FA（CC-BY-NC）同时做两件事：合并时给两�
 | 文字校正 | Whisper + Parakeet 两个 ASR 交叉验证，合并时按规则决定用哪边 | v5 和人工版本的差异约 0.36 处/100 词，比 v4 略好 |
 | 时间对齐 | Qwen3-ForcedAligner 对齐，再用 Whisper 锚点复核 | 和人工句子首尾都对应的句子：中位偏差 0.19 秒，起止超过 1 秒约 4.8%；MFA 和静音吸附都试过，更差 |
 | 审核标记 | 按规则自动打 `text`、`missing`、`changed`、`dropped`、`added` 标记 | 标记的句子 34% 确实有问题，没标记的句子错误率低得多 |
-| 自动裁决 | Parakeet 投票能确定的标记自动去掉；大模型确认“不补”的 `missing` 标记也自动去掉 | 新批次 163 处 `missing` 里去掉 56 处，验证过 20 处全对 |
+| 自动裁决 | Parakeet 投票能确定的标记自动去掉；大模型确认“不补”的 `missing`、盲听确认没说的 `dropped` 也去掉；`text` 只改说明 | Parakeet 新旧批次去掉 454 处；`missing` 去掉 56 处（评估集 30 / 30）；`dropped` 去掉 118 处（评估集 34 / 34，用户抽听 6 / 6） |
 | 质量门槛 | `agreement ≥ 0.90` 且被标记句子不超过 10% 才能直接发布 | 拦下了大部分差视频 |
 | 流程 | 每步有评估集对比、写入前空跑、写入后独立核对、备份可回滚 | 新旧批次都已上线，没有写坏过 |
 
@@ -835,5 +1017,6 @@ v4 用 torchaudio 的 MMS_FA（CC-BY-NC）同时做两件事：合并时给两�
 1. ~~换更准的对齐器~~：试过 P2-3（静音吸附）和 MFA，都比 Qwen 差。分析发现起止超过 1 秒的句子大多是分句和人工不同，对齐本身在严格对应的句子上只有 4.8% 超过 1 秒。下一步如果要改时间，应先看分句和人工句子起止的习惯。
 2. **`text` 标记的自动裁决**：线上 1,322 处。2026-12-17 评估过：大模型能可靠判断词对不对（98%），但这类标记标的就是时间问题，用 Whisper 锚点检验 273 个一个都过不了，不能删。方案 1 已上线：1,270 处送检，462 处（36%）词被确认，说明改成“词已确认，请检查时间”，审核时只看时间不用逐词听。
 3. **`dropped` 和 `changed` 自动裁决**：`dropped` 两轮共删 118 处（147 处里剩 29 处留给人工）：第一轮按“大模型判没被说且置信度 ≥ 0.9”删 55 处，第二轮按“盲听转写里没有被删且字幕缺的词”删 63 处（评估集 34/34）。以后新批次可以直接用第二轮的判据。`changed` 样本太少（评估集 2 个、线上 17 处），还没做。
-4. **多语言支持（P3）**：现在只支持英语。
+4. **多语言支持（P3）**：现在只支持英语。2026-12-18 五种语言找片完成（见 P3 节），下一步是选定语言、挑 10–15 个视频搭这个语言的评估集。
+5. **线上剩下要人工看的**：`missing` 22 处（试听页 `new/missing_prod_listen_20261218.md`）、`dropped` 29 处、`changed` 17 处，以及 `text` 标记。
 5. **自动发布和抽检（P4）**：还没做用户错误报告汇总和按比例抽检。
