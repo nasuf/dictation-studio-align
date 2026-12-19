@@ -1,38 +1,62 @@
-"""Judge the 22 missing marks that are actually on prod right now (/tmp/ds_scripts/missingprod/state.json),
-with llm_judge.judge_v2, so we can drop the ones the LLM says are right as they are (choice 'caption',
-confidence >= 0.9). The mark's start/end/detail come from the PROD state (that is what would be removed);
-the Whisper words and audio come from the local out_v5/parakeet/wav (the same recording prod was aligned on).
-Context rows (before/here/after) come from the PROD transcript, the text the user sees.
-Read-only: writes /tmp/ds_scripts/missingprod/judged.json, touches nothing on prod.
-Calls the paid DashScope API (key from env DASHSCOPE_API_KEY), cached in /tmp/ds_scripts/missingprod/llm_cache.
-Usage: venv/bin/python -I -u scripts/judge_missing_prod.py"""
+"""Judge the missing marks that are on prod right now (DIR/state.json, from prod_v5/dump_state.py) with
+llm_judge.judge_v2, so we can drop the ones the LLM says are right as they are (choice 'caption').
+The mark's start/end/detail come from the PROD state (that is what would be removed); the Whisper words and
+audio come from the local out_v5/parakeet/wav of the video's batch (new or old, the same recording prod was
+aligned on). Context rows (before/here/after) come from the PROD transcript, the text the user sees.
+Only videos that may be changed are judged: private, nobody reviewed, not refined, prod transcript == local out_v5.
+Read-only: writes DIR/judged.json, touches nothing on prod.
+Calls the paid DashScope API (key from env DASHSCOPE_API_KEY), cached in DIR/llm_cache.
+Usage: venv/bin/python -I -u scripts/judge_missing_prod.py [DIR]   (default /tmp/ds_scripts/missingprod)"""
 import collections
 import concurrent.futures
 import json
+import os
 import sys
 
 import soundfile as sf
 
 sys.path.insert(0, '/Users/songtao/Projects/dictation-studio-align/scripts')
 import llm_judge  # noqa: E402
+import text_confirm_batches as tb  # noqa: E402
 import vote_parakeet as vp  # noqa: E402
 
-NEW = '/Users/songtao/Projects/dictation-studio-align/new'
-DIR = '/tmp/ds_scripts/missingprod'
+ROOT = '/Users/songtao/Projects/dictation-studio-align'
+OLD_KEYS = set(json.load(open(f'{ROOT}/old/keys_v5.json')))
+DIR = sys.argv[1] if len(sys.argv) > 1 else '/tmp/ds_scripts/missingprod'
 WORKERS = 4
 
 
+def paths(key):
+    """out_v5, Parakeet words and wav of the video, in its batch (old/ keeps Parakeet outside batch/)."""
+    vid = key.split(':', 1)[1]
+    if key in OLD_KEYS:
+        return (f"{ROOT}/old/batch/out_v5/{key.replace(':', '__')}.json", f'{ROOT}/old/parakeet/{vid}.json',
+                f'{ROOT}/old/audio/{vid}.wav')
+    return (f"{ROOT}/new/batch/out_v5/{key.replace(':', '__')}.json", f'{ROOT}/new/batch/parakeet/{vid}.json',
+            f'{ROOT}/new/audio/{vid}.wav')
+
+
 def places(state):
-    out = []
+    out, skipped = [], collections.Counter()
     for key, v in sorted(state.items()):
         if not v:
             continue
         miss = [m for m in (v.get('marks') or []) if m['kinds'] == ['missing']]
         if not miss:
             continue
+        out_path, words_path, wav = paths(key)
+        why = ('not private' if v.get('visibility') != 'private' else 'reviewed' if v.get('review_log') else
+               'refined' if str(v.get('is_refined')).lower() == 'true' else
+               'no local out_v5' if not os.path.exists(out_path) else
+               'no parakeet/audio' if not (os.path.exists(words_path) and os.path.exists(wav)) else None)
+        if why is None and tb.rows_of(v['transcript']) != tb.rows_of(json.load(open(out_path))['transcript']):
+            why = 'transcript differs from local out_v5'
+        if why:
+            skipped[why] += len(miss)
+            continue
         vid = key.split(':', 1)[1]
-        o = json.load(open(f"{NEW}/batch/out_v5/{key.replace(':', '__')}.json"))
-        words = json.load(open(f'{NEW}/batch/parakeet/{vid}.json'))['words']
+        o = json.load(open(out_path))
+        words = json.load(open(words_path))['words']
         votes = [x for x in vp.votes_of(o, words) if x['kind'] == 'missing']
         auto = v['transcript']  # prod transcript: the text the user sees
         for m in miss:
@@ -50,20 +74,20 @@ def places(state):
                         'here': ' '.join(auto[k]['transcript'] for k in rows),
                         'after': auto[rows[-1] + 1]['transcript'] if rows[-1] + 1 < len(auto) else '',
                         'mark': m})
-    return out
+    return out, skipped
 
 
 def run():
     state = json.load(open(f'{DIR}/state.json'))
-    ps = places(state)
-    print('missing marks on prod:', len(ps), flush=True)
+    ps, skipped = places(state)
+    print('missing marks on prod to judge:', len(ps), 'skipped:', dict(skipped), flush=True)
     by_vid = collections.defaultdict(list)
     for p in ps:
         by_vid[p['vid']].append(p)
     done = []
 
     def one_video(group):
-        wave, sr = sf.read(f"{NEW}/audio/{group[0]['vid']}.wav")
+        wave, sr = sf.read(paths(group[0]['key'])[2])
         for p in group:
             p['llm'] = llm_judge.judge_v2({x: p[x] for x in ('key', 'kind', 't0', 't1', 'duration', 'caption',
                                                               'whisper', 'parakeet', 'before', 'here', 'after')},
